@@ -95,14 +95,20 @@ class Pipeline:
     def run(self, *cmd):
         """Print and run a command, its output goes to the step log; stop the pipeline if it fails."""
         cmd = [str(c) for c in cmd]
+        executable = os.path.basename(cmd[0])
+        use_apptainer = executable in {"DP3", "losoto", "wsclean"}
+        if use_apptainer:
+            image = os.getenv('LOFAR_SINGULARITY')
+            cmd = ["apptainer", "exec", image, *cmd]
         self.say("+ " + " ".join(shlex.quote(c) for c in cmd))
         if self.args.dry_run:
             return
         start = self.log.tell()
         ret = subprocess.run(cmd, stdout=self.log, stderr=subprocess.STDOUT)
         if ret.returncode != 0:
-            raise RuntimeError(f"{cmd[0]} exited with {ret.returncode}")
-        if os.path.basename(cmd[0]) == "losoto":
+            invoked = f"{executable} (via apptainer)" if use_apptainer else executable
+            raise RuntimeError(f"{invoked} exited with {ret.returncode}")
+        if executable == "losoto":
             # losoto exits with 0 even if an operation is unknown or a step failed
             self.log.flush()
             with open(self.log.name) as f:
