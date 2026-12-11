@@ -35,12 +35,28 @@ ionospheric scintillation of Cas A and Cyg A taken out of the sky model first.
 17 vstats       Stokes V flux statistics of img-model, img-bp, img-fj, img-res-basic and img-res-advanced
                 with one common mask (elevation >= 10 deg, I significant in img-bp) -> img/vstats.txt
 
+Common mode (steps 18-23, need --cm-eep-dir or $EEP_CM_DIR: the common-mode EEPs from make_vcm_eeps.py):
+the dipole output is modelled as v = g (e + c m), e the differential-mode response (the EEPs of step 1),
+m the common mode of the two arms, c the fraction of the common mode the receiver passes on.
+18 predictcm    common-mode terms of every sky component: MODEL_<X>_CE, _EC, _CC (X = CASA, CYGA, SKY)
+19 scalecm      scintillation scaling of the Cas A / Cyg A terms as in step 4 (-> MODEL_<X>_SCALED_<T>) and
+                their sums MODEL_DATA_SUM_SCALED_CE, _EC, _CC
+20 fitcm        fit_cm_coupling.py: bandpass g and coupling c together on DATA vs MODEL_DATA_SUM_SCALED
+                (+ _CE/_EC/_CC), c per polarisation (--cm-mode), c = 0 for --cm-exclude (default 0-23, the
+                inner ring of CS002 whose common-mode simulation is not trusted yet)
+                -> plots-cm/cm_coupling.{txt,npz,png}; CORRECTED_DATA_CM = data / (g g*) - common-mode model
+21 imagecm      img/img-cm
+22 verifycm     full-Jones solve on CORRECTED_DATA_CM -> cal-verify-cm.h5, plots-verify-cm (losoto plots and
+                plot_verify.py against the basic resonance model of step 13), verify_summary_cm.txt
+23 vstatscm     Stokes V statistics of img-bp, img-res-basic, img-res-advanced, img-cm -> img/vstats_cm.txt
+
 Every image step (imagemodel, imagebp, imagefj, imageres) also writes fractional circular polarisation
 images V/I for every channel and the MFS image (img/<name>-<chan>-VoverI.fits and .png, colour scale
 -0.5 ... +0.5, no blanking) and img/<name>-VoverI-overview.png.
 Every command is printed (and written to the step log, together with its output).
 Solutions, plots, images and logs go to cal_<MS name>/ next to the MS (or --outdir).
 Needs DP3, wsclean, losoto (with the RESONANCE operation), python-casacore and lofstatcal.
+Re-run only the common-mode part of an earlier run with --start 18.
 """
 import argparse
 import datetime
@@ -271,13 +287,76 @@ class Pipeline:
                  *[m["image"] for m in RESONANCE_MODELS.values()], "--ref", "img/img-bp", "--ms", self.ms, "--min-elev", "10", "--snr", "5",
                  "--out", "img/vstats.txt")
 
+    # ---- common mode
+    CM_TERMS = ("CE", "EC", "CC")
+
+    def cm_dir(self):
+        d = self.args.cm_eep_dir or os.environ.get("EEP_CM_DIR")
+        if not d:
+            raise RuntimeError("the common-mode steps need --cm-eep-dir or $EEP_CM_DIR (output of make_vcm_eeps.py)")
+        return d
+
+    def predictcm(self):
+        self.run(sys.executable, os.path.join(SCRIPTS, "predict_lfsm_ms.py"), self.ms, "--cm-eep-dir", self.cm_dir(),
+                 "--cm-only", "--processes", self.args.nproc, *shlex.split(self.args.predict_args))
+
+    def scalecm(self):
+        for term in self.CM_TERMS:
+            for d in ("CASA", "CYGA"):
+                self.dp3("DP3-scale-model.parset", **{"msin.datacolumn": f"MODEL_{d}_{term}",
+                                                      "msout.datacolumn": f"MODEL_{d}_SCALED_{term}",
+                                                      "corrupt.parmdb": "cal-scint.h5",
+                                                      "corrupt.direction": f"[MODEL_{d}]",
+                                                      "norm.parmdb": "cal-scint.h5"})
+            # create the sum column as a copy of MODEL_SKY_<term>, then add the scaled compact sources
+            out = f"MODEL_DATA_SUM_SCALED_{term}"
+            self.run("DP3", f"msin={self.ms}", f"msin.datacolumn=MODEL_SKY_{term}", "msout=.",
+                     f"msout.datacolumn={out}", "steps=[]")
+            query = f"UPDATE $t SET {out} = MODEL_CASA_SCALED_{term} + MODEL_CYGA_SCALED_{term} + MODEL_SKY_{term}"
+            self.say(f"+ taql '{query.replace('$t', self.ms)}'")
+            if not self.args.dry_run:
+                t = ct.table(self.ms, readonly=False, ack=False)  # noqa: F841 (used by taql as $t)
+                ct.taql(query)
+                t.close()
+
+    def fitcm(self):
+        self.run(sys.executable, os.path.join(SCRIPTS, "fit_cm_coupling.py"), self.ms, "--data-column", "DATA",
+                 "--model", "MODEL_DATA_SUM_SCALED", "--c-mode", self.args.cm_mode,
+                 "--exclude-antennas", self.args.cm_exclude,
+                 *(["--fit-range", self.args.cm_fit_range] if self.args.cm_fit_range else []),
+                 "--out-column", "CORRECTED_DATA_CM", "--outdir", "plots-cm")
+
+    def imagecm(self):
+        self.image("img/img-cm", "CORRECTED_DATA_CM")
+
+    def verifycm(self):
+        h5 = "cal-verify-cm.h5"
+        self.remove(h5)
+        self.dp3("DP3-solveFJ.parset", **{"msin.datacolumn": "CORRECTED_DATA_CM", "sol.h5parm": h5,
+                                          "sol.modeldatacolumns": "[MODEL_DATA_SUM_SCALED]"})
+        self.losoto(h5, os.path.join(PARSETS, "losoto-plot-fj.parset"), "plots-verify-cm")
+        m = RESONANCE_MODELS["basic"]
+        self.run(sys.executable, os.path.join(SCRIPTS, "plot_verify.py"), "cal-resonance.h5", h5,
+                 "--model", ",".join(m["soltabs"]), "--outdir", "plots-verify-cm", "--summary", "verify_summary_cm.txt")
+
+    def vstatscm(self):
+        self.run(sys.executable, os.path.join(SCRIPTS, "vstats.py"), "img/img-bp",
+                 *[m["image"] for m in RESONANCE_MODELS.values()], "img/img-cm", "--ref", "img/img-bp",
+                 "--ms", self.ms, "--min-elev", "10", "--snr", "5", "--out", "img/vstats_cm.txt")
+
     STEPS = ["predict", "scalarphase", "scint", "scale", "sum", "imagemodel", "bandpass", "applybp", "imagebp",
-             "fulljones", "applyfj", "imagefj", "resonance", "applyres", "imageres", "verifyfj", "vstats"]
+             "fulljones", "applyfj", "imagefj", "resonance", "applyres", "imageres", "verifyfj", "vstats",
+             "predictcm", "scalecm", "fitcm", "imagecm", "verifycm", "vstatscm"]
+    CM_STEPS = STEPS[17:]
 
     def execute(self):
         print(f"MS:     {self.ms}\noutput: {self.out}")
         for n, name in enumerate(self.STEPS, start=1):
             if n < self.args.start or n > self.args.stop:
+                continue
+            if name in self.CM_STEPS and not (self.args.cm_eep_dir or os.environ.get("EEP_CM_DIR")) \
+                    and self.args.start < self.STEPS.index(self.CM_STEPS[0]) + 1:
+                print(f"step {n}: {name} skipped (common mode: no --cm-eep-dir / $EEP_CM_DIR)")
                 continue
             logfile = os.path.join("logs", f"{n:02d}-{name}.log")
             print(f"[{datetime.datetime.now():%H:%M:%S}] step {n}: {name}  (log: {os.path.join(self.out, logfile)})",
@@ -302,8 +381,18 @@ def main():
     ap.add_argument("--nproc", type=int, default=1, help="processes for the prediction (~3 GB each at nside 64)")
     ap.add_argument("--predict-args", default="", help='extra arguments for predict_lfsm_ms.py, e.g. "--bodies NONE"')
     ap.add_argument("--outdir", help="output directory (default: cal_<MS name> next to the MS)")
+    ap.add_argument("--cm-eep-dir", default=None,
+                    help="common-mode EEP directory (make_vcm_eeps.py output) for steps 18-23 (default: $EEP_CM_DIR)")
+    ap.add_argument("--cm-mode", choices=["pol", "dipole", "global"], default="pol",
+                    help="coupling c per polarisation (default), per dipole, or one for all (step 20)")
+    ap.add_argument("--cm-exclude", default="0-23",
+                    help="antennas with c = 0 (default 0-23: inner ring of CS002; '' for none)")
+    ap.add_argument("--cm-fit-range", default=None, help="fit c only in this range (MHz), e.g. 55-70")
     ap.add_argument("--dry-run", action="store_true", help="only print the commands")
-    Pipeline(ap.parse_args()).execute()
+    args = ap.parse_args()
+    if args.cm_eep_dir:                                                     # the pipeline runs in the output directory
+        args.cm_eep_dir = os.path.realpath(args.cm_eep_dir)
+    Pipeline(args).execute()
 
 
 if __name__ == "__main__":

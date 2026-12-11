@@ -43,10 +43,57 @@ python predict_lfsm_ms.py MS [--split-columns ...] [--column MODEL_DATA_SUM] [--
 
 Requires lofstatcal (with its EEP files and interpolator cache set up) and python-casacore.
 
+**Common mode** (`--cm-eep-dir DIR`): models each dipole output as `v = e + c m`, where `e` is the differential-mode response (the normal EEPs), `m` the common mode of the dipole's two arms, and `c` the unknown fraction of the common mode the receiver passes on. For every output column `COL` it also writes `COL_CE` (⟨m_p e_q*⟩), `COL_EC` (⟨e_p m_q*⟩) and `COL_CC` (⟨m_p m_q*⟩), so that `V = EE + c_p CE + conj(c_q) EC + c_p conj(c_q) CC`. `--cm-only` writes only these three columns per component.
+
+### `make_vcm_eeps.py`: common-mode EEPs
+
+```
+python make_vcm_eeps.py LOFAR_LBA_EEP/CS002 LOFAR_LBA_EEP_VCM [--mode common] [--inner keep|zero]
+```
+
+Computes the common-mode patterns from the single-ended simulation data in the EEP files (`Voc_se`, `Zant_se`, `Zlna_se`; Arts et al. 2021, appendix), and writes them in the same `.mat` format, so lofstatcal loads them unchanged. Every arm is terminated with the single-ended LNA impedance. As a check, the script recomputes the differential mode and compares it with `Vdiff_pol1/2`: they agree to 3–7% for the outer 72 antennas of CS002, but not for the inner 24 (antennas 0–23).
+
+Every arm is loaded with `Zlna_se`, which fixes the LNA's common-mode input impedance to `Zlna_se/2`. With `--zc-r OHM --zc-c PF` (series, or `--zc-topology parallel`) the common-mode load is set separately while the differential input impedance stays `2·Zlna_se`; export both modes (`--mode common` and `--mode differential`) with the same values and use them together.
+
+### `scan_cm_load.py`: scan the LNA's common-mode input impedance
+
+```
+python scan_cm_load.py LOFAR_LBA_EEP/CS002 [--freqs 50-75] [--fit-range 52-72] [--data-fit resonance_fit_basic.txt]
+                       [--r-grid 0.5,500,25] [--c-grid 5,300,25] [--step 0.1] [--nproc 8] [--validate]
+```
+
+Scans `Z_c = R_c + 1/(jωC_c)` and compares the simulated common-mode resonance, `sqrt(P_cm/P_diff)` averaged over the sky and the outer antennas, with the resonance in the data: a Lorentzian with `--nu0`/`--gamma`, or the median fitted resonance from a RESONANCE fit file (`--data-fit`). Z, `Zlna_se` and the sky-averaged pattern products vary smoothly with frequency, so they are spline-interpolated from the 1 MHz samples to `--step` (check with `--validate`). Writes `scan_cm_load.{txt,npz,png}`; the first line of the table is the simulation's own load.
+
+### `fit_cm_coupling.py`: fit the common-mode coupling
+
+```
+python fit_cm_coupling.py MS [--data-column DATA] [--model MODEL_DATA_SUM_SCALED] [--c-mode pol|dipole|global]
+                             [--exclude-antennas 0-23] [--fit-range 55-70] [--out-column CORRECTED_DATA_CM]
+```
+
+Per channel, fits diagonal gains `g` (the bandpass) and the coupling `c` together, using all four correlations: `V = g_p conj(g_q) [EE + c_p CE + conj(c_q) EC + c_p conj(c_q) CC]`. It first solves the gains alone, then gains and `c`, and reports the residual for both. `c` is fitted per polarisation (default), per dipole, or as one value; excluded antennas keep `c = 0`. Writes `cm_coupling.{txt,npz,png}` and `OUT_COLUMN = V / (g_p conj(g_q)) − common-mode model`. In `calibrate_xst.py` these are steps 18–23 (`--cm-eep-dir`, or `$EEP_CM_DIR`).
+
 ## Other scripts
 
-- `calibrate_xst.py`: the full calibration pipeline for one MS, from prediction and scintillation correction to bandpass, full-Jones and resonance fits, verification and Stokes V statistics. See the [documentation](docs/lba_element_resonance.md#calibration-experiment).
+- `calibrate_xst.py`: the full calibration pipeline for one MS, from prediction and scintillation correction to bandpass, full-Jones and resonance fits, verification and Stokes V statistics, and (steps 18–23) the common-mode fit. See the [documentation](docs/lba_element_resonance.md#calibration-experiment).
 - `parsets/`: the DP3 and LoSoTo parsets used by the pipeline.
 - `fracpol_images.py`, `vstats.py`, `plot_resonance.py`, `plot_verify.py`: helpers for the pipeline's V/I images, Stokes V statistics and diagnostic plots.
 
 The resonance fit uses the `RESONANCE` operation in a modified LoSoTo.
+
+## nearfield_rfi.py — near-field RFI as an extra DDECal direction
+
+For a compact emitter close to the station (e.g. the PL610 comb source). The
+model is a spherical wave, consistent with the xst2ms phase-rotation and
+conjugation conventions; per-channel 2x2 source coherency is fitted to the data.
+
+    nearfield_rfi.py locate   X.MS --channels 120-305 --prefix rfi      # -> rfi.json, rfi.png
+    nearfield_rfi.py predict  X.MS --pos rfi.json                       # -> MODEL_RFI
+    DP3 ... ddecal.modeldatacolumns=[MODEL_DATA_SUM,MODEL_RFI] ddecal.mode=diagonal ddecal.nchan=1
+    nearfield_rfi.py subtract X.MS --h5parm rfi_dd.h5 --pos rfi.json    # -> DATA_RFISUB (only located channels)
+
+## corrupt_sum_models.py — sum of DDECal-corrupted model columns
+
+    corrupt_sum_models.py X.MS --h5parm rfi_dd.h5 --columns MODEL_DATA_SUM MODEL_RFI --out-column MODEL_AMPSUM
+
+OUT = sum_d G^d M^d G^dH with the amplitude solutions of each direction (phases only with --with-phases).

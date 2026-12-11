@@ -46,10 +46,28 @@ the source and diffuse-sky elevation cutoffs to the same value
 (--elevation-cutoff, default 5 deg), so a source is either its own component
 or below the horizon of the model.
 
+Common mode (--cm-eep-dir DIR, needs --model-source EEP):
+A dipole's output is modelled as v = e + c m, with e the differential-mode response
+(the EEPs above) and m the common-mode response of its two arms, read from a second
+EEP set in the same format (made with make_vcm_eeps.py). c (unknown, per dipole and
+polarisation, fitted later by fit_cm_coupling.py) is how much of the common mode the
+receiver lets through. Per sky component, besides the usual column COL (= EE, <e_p e_q*>)
+three more columns are written:
+    COL_CE  <m_p e_q*>     multiplied by c_p        in the visibility model
+    COL_EC  <e_p m_q*>     multiplied by conj(c_q)
+    COL_CC  <m_p m_q*>     multiplied by c_p conj(c_q)
+so that  V_pq = EE + c_p CE + conj(c_q) EC + c_p conj(c_q) CC  (per correlation, c_p
+the coefficient of the receptor (antenna, pol) of the row's first antenna). All
+columns get the same units, phase rotation and conjugation as the data, so the
+model holds in MS convention (with c the conjugate of the raw-convention value if
+the MS was conjugated). --cm-only writes only the three new columns per component
+(the EE columns of an earlier prediction stay as they are).
+
 Usage:
     predict_lfsm_ms.py MS [--split-columns ...] [--column MODEL_DATA] [--model-source EEP]
                           [--sources "Cas A,Cyg A"] [--bodies SUN] [--sky-nside 64]
                           [--no-diffuse-sky] [--processes 1] [--no-conjugate]
+                          [--cm-eep-dir DIR [--cm-only]]
 
 The EEP model needs the same set-up as lofstatcal itself: EEP files in EEP_DIR
 (or lofstatcal's default location), interpolator cache in INTERP_CACHE_DIR.
@@ -57,6 +75,7 @@ Requires lofstatcal (pip install of lofar_station_calibration) and python-casaco
 """
 import argparse
 import datetime
+import os
 import sys
 
 import numpy as np
@@ -90,11 +109,113 @@ def mjd_seconds_to_datetime(t):
     return datetime.datetime(1858, 11, 17) + datetime.timedelta(seconds=float(t))
 
 
-def run_worker(config, inputs, worker_id):
+def run_worker(config, inputs, worker_id, cm_eep_dir=None):
     from astropy.utils.iers import conf                                     # also in joblib worker processes
     conf.auto_max_age = None
+    if cm_eep_dir:
+        return run_worker_cm(config, inputs, worker_id, cm_eep_dir)
     from lofstatcal.visibility.model import worker_generate_corrected_visibilities
     return worker_generate_corrected_visibilities(config, inputs, worker_id)
+
+
+# ---------------------------------------------------------------- common mode
+def make_interpolator(config, station_name, path_to_eeps=None):
+    from lofstatcal.visibility.antenna_corrections.eep import EEPInterpolator
+    interp = EEPInterpolator(path_to_eeps=path_to_eeps, num_threads=config["parallel_threads"], station=station_name,
+                             single_antenna_solution=config["single_antenna_sampling"])
+    # lofstatcal's SkyInterpolator keeps its loaded interpolators in a class attribute (one dict shared by all
+    # instances, keyed by frequency block), so a second EEP set in the same process would silently use the
+    # first one's interpolators. Give every instance its own dict.
+    si = interp.sky_interpolator
+    si.interps = {k: None for k in si.interps_metadata}
+    return interp
+
+
+def sample_eeps(interp, freq_Hz, altaz):
+    """EEP Jones matrices (ant, pixel, pol, photon) for the directions of a component,
+    sampled exactly as lofstatcal's generate_and_apply_eeps does"""
+    w, _ = interp.sample_altaz_eeps(np.array([freq_Hz / 1e6]), np.array([altaz.alt.deg]), np.array([altaz.az.deg]))
+    return np.ascontiguousarray(w[:, 0])
+
+
+def _receptor_matrix(u, w):
+    """(2 nant, 2 npix) matrix M[(a,i),(p,k)] = u[a,p] w[a,p,i,k]"""
+    nant, npix = u.shape
+    return (w.transpose(0, 2, 1, 3) * u[:, None, :, None]).reshape(2 * nant, 2 * npix)
+
+
+def _to_vis(mat, nant):
+    """(2 nant, 2 nant) -> (nant, nant, 2, 2)"""
+    return mat.reshape(nant, 2, nant, 2).transpose(0, 2, 1, 3)
+
+
+def cm_terms(vis, E, C):
+    """EE = <e_p e_q*>, CE = <m_p e_q*>, CC = <m_p m_q*> (raw convention, full nant x nant x 2 x 2)
+    for one sky component: vis (nant, nant, npix) = A_pix exp(2 pi i b_pq . l / lambda), E/C (nant, npix, 2, 2).
+
+    vis is separable, vis[p,q,pix] = A g_p conj(g_q), so with u_p = vis[p,0] / sqrt(vis[0,0]) every term is
+    a matrix product. Falls back to a direct sum if the separation does not reproduce vis."""
+    nant, _, npix = vis.shape
+    A = vis[0, 0].real.astype(np.float64)
+    good = A > 0
+    u = np.zeros((nant, npix), dtype=np.complex128)
+    u[:, good] = vis[:, 0, good] / np.sqrt(A[good])
+    rng = np.random.default_rng(1)
+    pp, qq = rng.integers(0, nant, 64), rng.integers(0, nant, 64)
+    test = u[pp] * np.conj(u[qq])
+    ref = vis[pp, qq].astype(np.complex128)
+    if np.max(np.abs(test - ref)) > 1e-3 * max(np.max(np.abs(ref)), 1e-30):
+        return _cm_terms_direct(vis, E, C)
+    me = _receptor_matrix(u, E.astype(np.complex128))
+    mc = _receptor_matrix(u, C.astype(np.complex128))
+    return {"EE": _to_vis(me @ me.conj().T, nant),
+            "CE": _to_vis(mc @ me.conj().T, nant),
+            "CC": _to_vis(mc @ mc.conj().T, nant)}
+
+
+def _cm_terms_direct(vis, E, C):
+    """direct sum over pixels (slow, only if vis is not separable)"""
+    out = {}
+    for name, (W1, W2) in {"EE": (E, E), "CE": (C, E), "CC": (C, C)}.items():
+        # R[a,b,i,j] = sum_pix vis[a,b,pix] sum_k W1[a,pix,i,k] conj(W2[b,pix,j,k])
+        out[name] = np.einsum("abp,apik,bpjk->abij", vis, W1, np.conj(W2), optimize=True)
+    return out
+
+
+def run_worker_cm(config, inputs, worker_id, cm_eep_dir):
+    """like lofstatcal's worker_generate_corrected_visibilities, but with the common-mode terms"""
+    import tqdm
+    from lofstatcal.visibility.model import simulate_station_visibilities
+    from lofstatcal.visibility.antenna_corrections._apply import _apply_vis_corrections
+    if not inputs:
+        return []
+    station_name = f"{inputs[0]['metadata']['station_name']}{inputs[0]['metadata']['antenna_set']}"
+    e_interp = make_interpolator(config, station_name)
+    c_interp = make_interpolator(config, station_name, cm_eep_dir)
+    res, checked = [], False
+    for inp in tqdm.tqdm(inputs, desc=f"Vis model + common mode {worker_id - 2}", position=worker_id):
+        sim = simulate_station_visibilities(**inp)
+        f = sim["freq_Hz"]
+        terms = {}
+        for comp, (altaz, vis) in sim["model_vis"].items():
+            E = sample_eeps(e_interp, f, altaz)
+            C = sample_eeps(c_interp, f, altaz)
+            terms[comp] = cm_terms(vis, E, C)
+            if not checked:                                              # EE must equal lofstatcal's own result
+                # (on and above the diagonal: lofstatcal fills q < p with conj(R_pq) without transposing the
+                # 2x2 polarisation matrix, so its XY/YX are swapped there; rows of xst2ms MSs have p <= q)
+                ref = _apply_vis_corrections(model_vis=np.ascontiguousarray(vis), eep_weights=E)
+                iu = np.triu_indices(ref.shape[0])
+                dev = np.max(np.abs(terms[comp]["EE"][iu] - ref[iu])) / np.max(np.abs(ref))
+                print(f"  check: EE vs lofstatcal for {comp} at {f / 1e6:.2f} MHz: max rel. deviation {dev:.1e}",
+                      flush=True)
+                if dev > 1e-3:
+                    raise RuntimeError("the common-mode terms do not reproduce lofstatcal's EE model")
+                checked = True
+        res.append({"model_vis_sources": {k: v["EE"] for k, v in terms.items()},
+                    "cm_terms": {k: (v["CE"], v["CC"]) for k, v in terms.items()},
+                    "freq_Hz": f})
+    return res
 
 
 def main():
@@ -125,7 +246,20 @@ def main():
                     help="parallel workers; each builds/loads its own interpolators (memory!)")
     ap.add_argument("--conjugate", action=argparse.BooleanOptionalAction, default=True,
                     help="conjugate like xst2ms.py does by default (use --no-conjugate to match an MS made with it)")
+    ap.add_argument("--cm-eep-dir", default=None,
+                    help="EEP directory of the common mode (make_vcm_eeps.py output): also write the common-mode "
+                         "columns <COL>_CE, <COL>_EC, <COL>_CC for every output column")
+    ap.add_argument("--cm-only", action="store_true",
+                    help="with --cm-eep-dir: write only the common-mode columns, not the normal (EE) ones")
     args = ap.parse_args()
+    if args.cm_eep_dir:
+        if args.no_eeps or args.model_source != "EEP":
+            raise SystemExit("--cm-eep-dir needs --model-source EEP (and EEPs switched on)")
+        if not os.path.isdir(args.cm_eep_dir):
+            raise SystemExit(f"--cm-eep-dir: no such directory {args.cm_eep_dir}")
+        args.cm_eep_dir = os.path.realpath(args.cm_eep_dir)
+    elif args.cm_only:
+        raise SystemExit("--cm-only needs --cm-eep-dir")
 
     from lofstatcal.configuration.calibration_config import generate_default_calibration_configuration
     from lofstatcal.misc.stations import get_station_baselines, get_station_earthlocation
@@ -162,7 +296,10 @@ def main():
         if "SKY" in colmap and args.no_diffuse_sky:
             print("note: --no-diffuse-sky, so the SKY column only holds unmapped compact components (if any)")
     total_column = args.column if args.column else (None if colmap else "MODEL_DATA")
-    out_columns = list(dict.fromkeys(list(colmap.values()) + ([total_column] if total_column else [])))
+    base_columns = list(dict.fromkeys(list(colmap.values()) + ([total_column] if total_column else [])))
+    CM_TERMS = ("CE", "EC", "CC")
+    cm_columns = [f"{col}_{t}" for col in base_columns for t in CM_TERMS] if args.cm_eep_dir else []
+    out_columns = ([] if args.cm_only else base_columns) + cm_columns
 
     ms = ct.table(args.ms, readonly=False, ack=False)
     ant = ct.table(args.ms + "/ANTENNA", ack=False)
@@ -177,9 +314,15 @@ def main():
         raise SystemExit(f"lofstatcal has {baselines.shape[0]} antennas for {field}, the MS has {nant}")
     spw = ct.table(args.ms + "/SPECTRAL_WINDOW", ack=False)
     ddesc = ct.table(args.ms + "/DATA_DESCRIPTION", ack=False).getcol("SPECTRAL_WINDOW_ID")
+    def describe(col):
+        return ("lofstatcal sky x EEP model" if col == total_column else
+                "lofstatcal model of " + ", ".join(k for k, v in colmap.items() if v == col) + " x EEP")
     for col in out_columns:
-        ensure_column(ms, col, "lofstatcal sky x EEP model (predict_lfsm_ms.py)" if col == total_column else
-                      "lofstatcal model of " + ", ".join(k for k, v in colmap.items() if v == col) + " x EEP (predict_lfsm_ms.py)")
+        if col in cm_columns:
+            base, term = col.rsplit("_", 1)
+            ensure_column(ms, col, f"{describe(base)}, common-mode term {term} (predict_lfsm_ms.py)")
+        else:
+            ensure_column(ms, col, describe(col) + " (predict_lfsm_ms.py)")
 
     # ---- one lofstatcal input per (snapshot, channel with data)
     times = ms.getcol("TIME")
@@ -229,19 +372,38 @@ def main():
           f"elevation cutoff {args.elevation_cutoff} deg")
     print("output: " + ", ".join([f"{k} -> {v}" for k, v in colmap.items()] +
                                  ([f"sum -> {total_column}"] if total_column else [])))
+    if args.cm_eep_dir:
+        print(f"common mode: EEPs from {args.cm_eep_dir}; writing "
+              + ", ".join(out_columns) + (" (--cm-only)" if args.cm_only else ""))
+    if config["use_eeps"] and args.model_source == "EEP":
+        # build the interpolator caches once here, so parallel workers do not build them at the same time
+        # (a new EEP set, e.g. from make_vcm_eeps.py, has no cache yet)
+        fpred = np.array([blocks[ib][3][c] for ib, c in where]) / 1e6
+        for path in (None, args.cm_eep_dir) if args.cm_eep_dir else (None,):
+            interp = make_interpolator(config, field, path)
+            lo, hi = interp.freq_limits
+            print(f"  EEP interpolator {interp.path_to_eeps}: {len(interp.eep_files)} files, "
+                  f"{lo:.1f}-{hi:.1f} MHz, cache {interp.cache_dir}, "
+                  f"{interp.bytes_per_interp / 1e9:.1f} GB per loaded frequency block and process")
+            if len(fpred) and (fpred.min() < lo or fpred.max() > hi):
+                raise SystemExit(f"channels {fpred.min():.2f}-{fpred.max():.2f} MHz are outside the EEPs of {path or 'EEP_DIR'}")
+            interp.unload_all()
+            del interp
 
     # ---- lofstatcal model (its own tqdm progress bars)
     if args.processes > 1:
         import joblib
         chunks = [list(range(i, len(inputs), args.processes)) for i in range(args.processes)]
-        parts = joblib.Parallel(n_jobs=args.processes)(
-            joblib.delayed(run_worker)(config, [inputs[k] for k in idx], i + 2) for i, idx in enumerate(chunks))
+        # max_nbytes=None: no memory-mapping of arguments into /dev/shm (small in containers -> SIGBUS)
+        parts = joblib.Parallel(n_jobs=args.processes, max_nbytes=None)(
+            joblib.delayed(run_worker)(config, [inputs[k] for k in idx], i + 2, args.cm_eep_dir)
+            for i, idx in enumerate(chunks))
         results = [None] * len(inputs)
         for idx, part in zip(chunks, parts):
             for k, r in zip(idx, part):
                 results[k] = r
     else:
-        results = run_worker(config, inputs, 2)
+        results = run_worker(config, inputs, 2, args.cm_eep_dir)
 
     # ---- units, MS convention, write
     pixel_area = None
@@ -272,15 +434,29 @@ def main():
             # lofstatcal: Kelvin per pixel (diffuse sky on) or Jy (off), flux split over the two pols
             scale = 2.0 * (jy_per_kelvin(pixel_area, f / 1e6) if pixel_area else 1.0)
             rot = np.exp(2j * np.pi * uvw_w[r0:r0 + nrow][row_ok] * f / C_LIGHT)[:, None]   # as xst2ms
+
+            def to_ms(v):                                                     # (nrow_ok, 2, 2) raw -> MS rows
+                v = scale * v.reshape(-1, 4) * rot                            # XX, XY, YX, YY
+                return np.conj(v) if args.conjugate else v
+
+            def add(col, v):
+                if col in out:
+                    out[col][row_ok, c] += v
+
             for comp, R in res["model_vis_sources"].items():                 # R: (nant, nant, 2, 2), raw convention
                 seen[comp] = seen.get(comp, 0) + 1
-                v = scale * R[a1, a2].reshape(-1, 4) * rot                   # XX, XY, YX, YY
-                if args.conjugate:
-                    v = np.conj(v)
-                if colmap:
-                    out[column_of(comp)][row_ok, c] += v
-                if total_column:
-                    out[total_column][row_ok, c] += v
+                terms = {"": R[a1, a2]}
+                if args.cm_eep_dir:
+                    CE, CC = res["cm_terms"][comp]
+                    terms["_CE"] = CE[a1, a2]
+                    terms["_EC"] = np.conj(CE[a2, a1]).transpose(0, 2, 1)     # <e_p m_q*> = conj(<m_q e_p*>)^T
+                    terms["_CC"] = CC[a1, a2]
+                for suffix, R_t in terms.items():
+                    v = to_ms(R_t)
+                    if colmap:
+                        add(column_of(comp) + suffix, v)
+                    if total_column:
+                        add(total_column + suffix, v)
         for col in out_columns:
             ms.putcol(col, out[col], r0, nrow)
     ms.close()
